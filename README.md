@@ -1,139 +1,108 @@
 # RAG-pipeline
-# =========================
-# 1️⃣ Kutubxonalar
-# =========================
-!pip install faiss-cpu sentence-transformers pymupdf tqdm
-
+import os
 import fitz  # PyMuPDF
-import numpy as np
-import faiss
+import docx
+import pandas as pd
 from sentence_transformers import SentenceTransformer
+import faiss
+import numpy as np
 from tqdm import tqdm
 
-# =========================
-# 2️⃣ Hujjatlarni o'qish (PDF misoli)
-# =========================
-def load_pdf(path):
-    """PDF fayldan har bir sahifani dictionary ko'rinishida olish"""
-    doc = fitz.open(path)
-    pages = []
-    for i, page in enumerate(doc):
-        pages.append({
-            "text": page.get_text(),
-            "page": i + 1,
-            "source": path
-        })
-    return pages
+# --- CONFIG ---
+DATA_DIR = "armright"  # Fayllar joylashgan papka
+CHUNK_SIZE = 500  # token / so'zlar bo'yicha approx
+CHUNK_OVERLAP = 50
 
-# =========================
-# 3️⃣ Text chunk qilish
-# =========================
-def chunk_text(text, chunk_size=500, overlap=100):
-    """Matnni kichik bo'laklarga bo'lish, overlap bilan"""
+# --- Embedding modeli ---
+model = SentenceTransformer('all-MiniLM-L6-v2')
+
+# --- Vector DB yaratish ---
+dimension = model.get_sentence_embedding_dimension()
+index = faiss.IndexFlatL2(dimension)
+
+# --- Metadata saqlash uchun list ---
+metadata_list = []
+
+# --- Helper functions ---
+def read_pdf(path):
+    text = ""
+    doc = fitz.open(path)
+    for page in doc:
+        text += page.get_text()
+    return text
+
+def read_docx(path):
+    doc = docx.Document(path)
+    text = "\n".join([para.text for para in doc.paragraphs])
+    return text
+
+def read_excel(path):
+    df = pd.read_excel(path)
+    text = ""
+    for col in df.columns:
+        text += " ".join(df[col].astype(str).tolist()) + "\n"
+    return text
+
+def chunk_text(text, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP):
+    words = text.split()
     chunks = []
     start = 0
-    while start < len(text):
-        end = start + chunk_size
-        chunks.append(text[start:end])
-        start = end - overlap
+    while start < len(words):
+        end = min(start + chunk_size, len(words))
+        chunk = " ".join(words[start:end])
+        chunks.append(chunk)
+        start += chunk_size - overlap
     return chunks
 
-# =========================
-# 4️⃣ Hujjatlarni chunk + metadata bilan tayyorlash
-# =========================
-documents = []
-metadata = []
+# --- Fayllarni o'qish ---
+all_texts = []
+all_meta = []
 
-pdf_files = ["safety_rules.pdf", "tech_process.pdf"]  # sizning PDF fayllar
+for root, dirs, files in os.walk(DATA_DIR):
+    for file in tqdm(files):
+        file_path = os.path.join(root, file)
+        ext = file.split('.')[-1].lower()
+        try:
+            if ext == "pdf":
+                text = read_pdf(file_path)
+            elif ext == "docx":
+                text = read_docx(file_path)
+            elif ext in ["xls", "xlsx"]:
+                text = read_excel(file_path)
+            else:
+                continue
+        except Exception as e:
+            print(f"Error reading {file_path}: {e}")
+            continue
 
-for pdf in pdf_files:
-    pages = load_pdf(pdf)
-    for page in pages:
-        chunks = chunk_text(page["text"])
-        for chunk in chunks:
-            documents.append(chunk)
-            metadata.append({
-                "source": page["source"],
-                "page": page["page"]
+        # --- Chunk qilish ---
+        chunks = chunk_text(text)
+        all_texts.extend(chunks)
+
+        # --- Metadata ---
+        for i, chunk in enumerate(chunks):
+            all_meta.append({
+                "chunk_id": f"{file}_{i}",
+                "file_name": file,
+                "file_path": file_path,
+                "chunk_index": i
             })
 
-# =========================
-# 5️⃣ Embedding yaratish (multilingual-e5, 768 dim)
-# =========================
-model = SentenceTransformer("intfloat/multilingual-e5-base")
+# --- Embedding yaratish ---
+print("Embedding yaratilyapti...")
+embeddings = model.encode(all_texts, convert_to_numpy=True, show_progress_bar=True)
 
-# Har bir chunk boshiga 'passage:' qo'shish
-passages = ["passage: " + d for d in documents]
-
-# Embedding
-embeddings = model.encode(passages, show_progress_bar=True)
-embeddings = np.array(embeddings).astype("float32")
-
-# =========================
-# 6️⃣ Cosine similarity uchun normalize
-# =========================
-faiss.normalize_L2(embeddings)
-
-# =========================
-# 7️⃣ FAISS IndexFlatIP yaratish
-# =========================
-dim = 768
-index = faiss.IndexFlatIP(dim)
+# --- FAISS ga qo'shish ---
 index.add(embeddings)
+metadata_list.extend(all_meta)
 
-# =========================
-# 8️⃣ Qidiruv funksiyasi
-# =========================
-def search(question, k=5):
-    """Savol berilganda eng yaqin k chunkni FAISS orqali topish"""
-    query = model.encode(
-        ["query: " + question],
-        normalize_embeddings=True
-    ).astype("float32")
+print(f"Vector DB tayyor. Total chunks: {len(all_texts)}")
 
-    D, I = index.search(query, k)
-
-    results = []
-    for idx in I[0]:
-        results.append({
-            "text": documents[idx],
-            "metadata": metadata[idx]
-        })
-    return results
-
-# =========================
-# 9️⃣ Prompt yaratish (LLM uchun)
-# =========================
-def build_prompt(question, retrieved_chunks):
-    """Topilgan chunklarni LLM uchun bitta promptga birlashtirish"""
-    context = "\n\n".join([c["text"] for c in retrieved_chunks])
-
-    prompt = f"""
-Siz tog'-metallurgiya kombinati uchun yordamchi AI botsiz.
-Faqat quyidagi ma'lumotlarga asoslanib javob bering.
-
-Context:
-{context}
-
-Savol:
-{question}
-
-Agar contextda javob bo‘lmasa, "Hujjatlarda topilmadi" deb ayting.
-"""
-    return prompt
-
-# =========================
-# 10️⃣ Misol: savol berish
-# =========================
-question = "Olovli pechda ishlashda qanday xavfsizlik qoidalari bor?"
-top_chunks = search(question, k=5)
-prompt = build_prompt(question, top_chunks)
-
-# Natijani ko'rish
-for i, chunk in enumerate(top_chunks):
-    print(f"--- Top chunk {i+1} ---")
-    print("Text:", chunk["text"][:200], "...")
-    print("Metadata:", chunk["metadata"])
-    print()
-    
-print("LLM prompt tayyor:", prompt[:500], "...")
+# --- Test qidiruv ---
+query = "Xodimga ta’til berish tartibi"
+query_vec = model.encode([query], convert_to_numpy=True)
+k = 3
+distances, indices = index.search(query_vec, k)
+print("Eng mos chunklar:")
+for i in indices[0]:
+    print(metadata_list[i]["file_name"], "->", all_texts[i][:100], "...")
